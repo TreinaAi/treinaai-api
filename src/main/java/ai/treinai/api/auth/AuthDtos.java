@@ -16,9 +16,18 @@ public final class AuthDtos {
             @NotBlank @Size(max = 200) String password) {
     }
 
+    public record RegisterRequest(
+            @NotBlank @Size(max = 64) String inviteCode,
+            @NotBlank @Email @Size(max = 320) String email,
+            @NotBlank @Size(max = 200) String password) {
+    }
+
     public record LoginResponse(String accessToken, String tokenType, Instant expiresAt) {
     }
 
-    public record UserResponse(UUID id, String email) {
+    public record UserResponse(UUID id, String email, boolean admin) {
+    }
+
+    public record InviteResponse(String code, Instant expiresAt) {
     }
 }

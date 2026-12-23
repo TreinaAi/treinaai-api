@@ -27,7 +27,9 @@ public class BearerTokenFilter extends OncePerRequestFilter {
             ApiPrincipal principal = authService.authenticate(authorization.substring(7));
             if (principal != null) {
                 var authentication = new UsernamePasswordAuthenticationToken(
-                        principal, null, AuthorityUtils.createAuthorityList("ROLE_USER"));
+                        principal, null, principal.admin()
+                                ? AuthorityUtils.createAuthorityList("ROLE_USER", "ROLE_ADMIN")
+                                : AuthorityUtils.createAuthorityList("ROLE_USER"));
                 SecurityContextHolder.getContext().setAuthentication(authentication);
             }
         }
