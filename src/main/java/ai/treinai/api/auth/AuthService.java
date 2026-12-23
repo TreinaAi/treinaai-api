@@ -1,0 +1,125 @@
+package ai.treinai.api.auth;
+
+import ai.treinai.api.error.ApiException;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.sql.Timestamp;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Base64;
+import java.util.HexFormat;
+import java.util.Locale;
+import java.util.UUID;
+
+@Service
+public class AuthService {
+    private final UserAccountRepository users;
+    private final JdbcTemplate jdbc;
+    private final PasswordEncoder passwordEncoder;
+    private final Duration tokenLifetime;
+    private final String fakePasswordHash;
+    private final SecureRandom secureRandom = new SecureRandom();
+
+    public AuthService(
+            UserAccountRepository users,
+            JdbcTemplate jdbc,
+            PasswordEncoder passwordEncoder,
+            @Value("${app.auth.token-lifetime:PT12H}") Duration tokenLifetime) {
+        this.users = users;
+        this.jdbc = jdbc;
+        this.passwordEncoder = passwordEncoder;
+        this.tokenLifetime = tokenLifetime;
+        this.fakePasswordHash = passwordEncoder.encode("not-a-real-user-password");
+    }
+
+    @Transactional(noRollbackFor = ApiException.class)
+    public AuthDtos.LoginResponse login(AuthDtos.LoginRequest request) {
+        if (request.password().getBytes(StandardCharsets.UTF_8).length > 72) {
+            throw new ApiException(400, "invalid_password_length", "Password exceeds the supported length.");
+        }
+        String email = request.email().trim().toLowerCase(Locale.ROOT);
+        String loginKey = sha256(email);
+
+        Boolean locked = jdbc.queryForObject(
+                "SELECT COALESCE(bool_or(locked_until > now()), false) FROM login_attempt WHERE login_key = ?",
+                Boolean.class, loginKey);
+        if (Boolean.TRUE.equals(locked)) {
+            throw new ApiException(429, "login_rate_limited", "Too many failed login attempts.");
+        }
+
+        UserAccount user = users.findByEmail(email).orElse(null);
+        String candidateHash = user == null ? fakePasswordHash : user.getPasswordHash();
+        if (!passwordEncoder.matches(request.password(), candidateHash) || user == null) {
+            recordFailure(loginKey);
+            throw new ApiException(401, "invalid_credentials", "Email or password is incorrect.");
+        }
+
+        jdbc.update("DELETE FROM login_attempt WHERE login_key = ?", loginKey);
+        jdbc.update("DELETE FROM api_session WHERE expires_at <= now()");
+        byte[] tokenBytes = new byte[32];
+        secureRandom.nextBytes(tokenBytes);
+        String token = Base64.getUrlEncoder().withoutPadding().encodeToString(tokenBytes);
+        Instant expiresAt = Instant.now().plus(tokenLifetime);
+        jdbc.update(
+                "INSERT INTO api_session(token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+                sha256(token), user.getId(), Timestamp.from(expiresAt));
+        return new AuthDtos.LoginResponse(token, "Bearer", expiresAt);
+    }
+
+    @Transactional
+    public void logout(String token) {
+        jdbc.update("DELETE FROM api_session WHERE token_hash = ?", sha256(token));
+    }
+
+    @Transactional(readOnly = true)
+    public ApiPrincipal authenticate(String token) {
+        if (token == null || token.length() < 40 || token.length() > 100) {
+            return null;
+        }
+        return jdbc.query(
+                "SELECT u.id, u.email FROM api_session s JOIN app_user u ON u.id = s.user_id " +
+                        "WHERE s.token_hash = ? AND s.expires_at > now()",
+                resultSet -> resultSet.next()
+                        ? new ApiPrincipal(resultSet.getObject("id", UUID.class), resultSet.getString("email"))
+                        : null,
+                sha256(token));
+    }
+
+    private void recordFailure(String loginKey) {
+        jdbc.update("""
+                INSERT INTO login_attempt(login_key, failures, window_started_at, locked_until)
+                VALUES (?, 1, now(), NULL)
+                ON CONFLICT (login_key) DO UPDATE SET
+                    failures = CASE
+                        WHEN login_attempt.window_started_at < now() - interval '15 minutes' THEN 1
+                        ELSE login_attempt.failures + 1
+                    END,
+                    locked_until = CASE
+                        WHEN login_attempt.window_started_at < now() - interval '15 minutes' THEN NULL
+                        WHEN login_attempt.failures + 1 >= 5 THEN now() + interval '15 minutes'
+                        ELSE NULL
+                    END,
+                    window_started_at = CASE
+                        WHEN login_attempt.window_started_at < now() - interval '15 minutes' THEN now()
+                        ELSE login_attempt.window_started_at
+                    END
+                """, loginKey);
+    }
+
+    private static String sha256(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException exception) {
+            throw new IllegalStateException("SHA-256 is not available", exception);
+        }
+    }
+}
