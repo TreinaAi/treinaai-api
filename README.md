@@ -23,6 +23,10 @@ Todos os erros usam o formato `timestamp`, `status`, `code`, `message`, `path` e
 
 `POST` retorna `201 Created` na primeira gravação, `200 OK` ao repetir exatamente o mesmo conteúdo e `409 Conflict` (`idempotency_conflict`) quando o mesmo `clientId` já existe com outro conteúdo. A chave é única por usuário e tipo de registro. O PostgreSQL aplica a unicidade e o insert concorrente é tratado atomicamente; não há sobrescrita. Exclusão de registro inexistente ou de outro usuário retorna `404`.
 
+### Swagger / OpenAPI
+
+Com a API em execução, a documentação interativa está em `http://localhost:8080/swagger-ui/index.html`; o contrato OpenAPI JSON fica em `http://localhost:8080/v3/api-docs`. A UI e a especificação descrevem o esquema Bearer: use **Authorize** e informe o token retornado pelo login (sem escrever `Bearer` antes dele). Somente a UI e o schema são públicos; todas as operações de dados continuam exigindo autenticação, exceto `POST /api/v1/auth/login`. Não use credenciais reais em ambientes compartilhados para testar pela UI.
+
 ### Sessão
 
 ```json
