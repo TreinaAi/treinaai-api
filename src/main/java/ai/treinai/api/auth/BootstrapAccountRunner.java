@@ -1,6 +1,8 @@
 package ai.treinai.api.auth;
 
 import jakarta.validation.Validator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
@@ -14,6 +16,8 @@ import java.util.UUID;
 
 @Component
 public class BootstrapAccountRunner implements ApplicationRunner {
+    private static final Logger log = LoggerFactory.getLogger(BootstrapAccountRunner.class);
+
     private final UserAccountRepository users;
     private final PasswordEncoder passwordEncoder;
     private final Validator validator;
@@ -39,18 +43,21 @@ public class BootstrapAccountRunner implements ApplicationRunner {
         if (email.isBlank() && password.isBlank()) {
             return;
         }
-        if (email.isBlank() || password.isBlank() || password.length() < 12
-                || password.getBytes(StandardCharsets.UTF_8).length > 72 || email.length() > 320) {
-            throw new IllegalStateException("Bootstrap requires a valid email and a password of at least 12 characters.");
+        int passwordBytes = password.getBytes(StandardCharsets.UTF_8).length;
+        if (email.isBlank() || password.isBlank() || passwordBytes < AuthService.MIN_PASSWORD_BYTES
+                || passwordBytes > AuthService.MAX_PASSWORD_BYTES || email.length() > 320) {
+            throw new IllegalStateException("Bootstrap requires a valid email and a password of 12 to 72 bytes.");
         }
         String normalizedEmail = email.trim().toLowerCase(Locale.ROOT);
         if (!validator.validate(new AuthDtos.LoginRequest(normalizedEmail, password)).isEmpty()) {
             throw new IllegalStateException("Bootstrap requires a valid email and password.");
         }
         if (users.findByEmail(normalizedEmail).isPresent()) {
-            throw new IllegalStateException("The bootstrap account already exists; remove bootstrap variables.");
+            // Existing accounts are never modified, so restarts with the variables still set are safe.
+            log.info("Bootstrap account already exists; bootstrap variables were ignored.");
+            return;
         }
-        users.save(new UserAccount(UUID.randomUUID(), normalizedEmail, passwordEncoder.encode(password)));
-        System.out.println("Bootstrap account provisioned. Remove bootstrap environment variables now.");
+        users.save(new UserAccount(UUID.randomUUID(), normalizedEmail, passwordEncoder.encode(password), true));
+        log.info("Bootstrap admin account provisioned.");
     }
 }

@@ -11,6 +11,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.security.SecureRandom;
+import java.sql.ResultSet;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
@@ -21,10 +22,17 @@ import java.util.UUID;
 
 @Service
 public class AuthService {
+    static final int MIN_PASSWORD_BYTES = 12;
+    static final int MAX_PASSWORD_BYTES = 72;
+    // Crockford-style alphabet without ambiguous characters (0/O, 1/I/L, U).
+    private static final String INVITE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ";
+    private static final int INVITE_CODE_LENGTH = 20;
+
     private final UserAccountRepository users;
     private final JdbcTemplate jdbc;
     private final PasswordEncoder passwordEncoder;
     private final Duration tokenLifetime;
+    private final Duration inviteLifetime;
     private final String fakePasswordHash;
     private final SecureRandom secureRandom = new SecureRandom();
 
@@ -32,11 +40,13 @@ public class AuthService {
             UserAccountRepository users,
             JdbcTemplate jdbc,
             PasswordEncoder passwordEncoder,
-            @Value("${app.auth.token-lifetime:PT12H}") Duration tokenLifetime) {
+            @Value("${app.auth.token-lifetime:PT12H}") Duration tokenLifetime,
+            @Value("${app.auth.invite-lifetime:P7D}") Duration inviteLifetime) {
         this.users = users;
         this.jdbc = jdbc;
         this.passwordEncoder = passwordEncoder;
         this.tokenLifetime = tokenLifetime;
+        this.inviteLifetime = inviteLifetime;
         this.fakePasswordHash = passwordEncoder.encode("not-a-real-user-password");
     }
 
@@ -63,6 +73,53 @@ public class AuthService {
         }
 
         jdbc.update("DELETE FROM login_attempt WHERE login_key = ?", loginKey);
+        return issueToken(user.getId());
+    }
+
+    @Transactional
+    public AuthDtos.LoginResponse register(AuthDtos.RegisterRequest request) {
+        int passwordBytes = request.password().getBytes(StandardCharsets.UTF_8).length;
+        if (passwordBytes < MIN_PASSWORD_BYTES || passwordBytes > MAX_PASSWORD_BYTES) {
+            throw new ApiException(400, "invalid_password_length",
+                    "Password must have between 12 and 72 bytes.");
+        }
+        String codeHash = sha256(normalizeInviteCode(request.inviteCode()));
+        Boolean validInvite = jdbc.query(
+                "SELECT 1 FROM invite_code WHERE code_hash = ? AND used_at IS NULL AND expires_at > now() FOR UPDATE",
+                ResultSet::next, codeHash);
+        if (!Boolean.TRUE.equals(validInvite)) {
+            throw new ApiException(400, "invalid_invite", "Invite code is invalid, expired or already used.");
+        }
+
+        String email = request.email().trim().toLowerCase(Locale.ROOT);
+        UUID userId = UUID.randomUUID();
+        int inserted = jdbc.update(
+                "INSERT INTO app_user(id, email, password_hash, is_admin) VALUES (?, ?, ?, false) " +
+                        "ON CONFLICT (email) DO NOTHING",
+                userId, email, passwordEncoder.encode(request.password()));
+        if (inserted == 0) {
+            throw new ApiException(409, "email_already_registered", "An account already exists for this email.");
+        }
+        jdbc.update("UPDATE invite_code SET used_at = now(), used_by = ? WHERE code_hash = ?", userId, codeHash);
+        return issueToken(userId);
+    }
+
+    @Transactional
+    public AuthDtos.InviteResponse createInvite(UUID adminId) {
+        StringBuilder code = new StringBuilder();
+        for (int i = 0; i < INVITE_CODE_LENGTH; i++) {
+            if (i > 0 && i % 4 == 0) {
+                code.append('-');
+            }
+            code.append(INVITE_ALPHABET.charAt(secureRandom.nextInt(INVITE_ALPHABET.length())));
+        }
+        Instant expiresAt = Instant.now().plus(inviteLifetime);
+        jdbc.update("INSERT INTO invite_code(code_hash, created_by, expires_at) VALUES (?, ?, ?)",
+                sha256(normalizeInviteCode(code.toString())), adminId, Timestamp.from(expiresAt));
+        return new AuthDtos.InviteResponse(code.toString(), expiresAt);
+    }
+
+    private AuthDtos.LoginResponse issueToken(UUID userId) {
         jdbc.update("DELETE FROM api_session WHERE expires_at <= now()");
         byte[] tokenBytes = new byte[32];
         secureRandom.nextBytes(tokenBytes);
@@ -70,7 +127,7 @@ public class AuthService {
         Instant expiresAt = Instant.now().plus(tokenLifetime);
         jdbc.update(
                 "INSERT INTO api_session(token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-                sha256(token), user.getId(), Timestamp.from(expiresAt));
+                sha256(token), userId, Timestamp.from(expiresAt));
         return new AuthDtos.LoginResponse(token, "Bearer", expiresAt);
     }
 
@@ -85,10 +142,11 @@ public class AuthService {
             return null;
         }
         return jdbc.query(
-                "SELECT u.id, u.email FROM api_session s JOIN app_user u ON u.id = s.user_id " +
+                "SELECT u.id, u.email, u.is_admin FROM api_session s JOIN app_user u ON u.id = s.user_id " +
                         "WHERE s.token_hash = ? AND s.expires_at > now()",
                 resultSet -> resultSet.next()
-                        ? new ApiPrincipal(resultSet.getObject("id", UUID.class), resultSet.getString("email"))
+                        ? new ApiPrincipal(resultSet.getObject("id", UUID.class), resultSet.getString("email"),
+                                resultSet.getBoolean("is_admin"))
                         : null,
                 sha256(token));
     }
@@ -112,6 +170,10 @@ public class AuthService {
                         ELSE login_attempt.window_started_at
                     END
                 """, loginKey);
+    }
+
+    private static String normalizeInviteCode(String code) {
+        return code.replaceAll("[\\s-]", "").toUpperCase(Locale.ROOT);
     }
 
     private static String sha256(String value) {

@@ -42,5 +42,6 @@ app:
     allowed-origins: ${APP_CORS_ALLOWED_ORIGINS:http://localhost:4200}
   auth:
     token-lifetime: PT12H
+    invite-lifetime: ${APP_INVITE_LIFETIME:P7D}
     bootstrap-email: ${APP_BOOTSTRAP_EMAIL:}
     bootstrap-password: ${APP_BOOTSTRAP_PASSWORD:}

@@ -9,8 +9,10 @@ Todos os erros usam o formato `timestamp`, `status`, `code`, `message`, `path` e
 | Método | Endpoint | Uso |
 | --- | --- | --- |
 | `POST` | `/auth/login` | Autentica a conta privada; retorna token Bearer e expiração |
-| `GET` | `/auth/me` | Retorna a conta autenticada |
+| `POST` | `/auth/register` | Cria conta com código de convite; retorna token Bearer e expiração (`201`) |
+| `GET` | `/auth/me` | Retorna a conta autenticada (`id`, `email`, `admin`) |
 | `POST` | `/auth/logout` | Revoga a sessão do token enviado |
+| `POST` | `/invites` | Somente admin: gera um código de convite de uso único (`201`, `code`, `expiresAt`) |
 | `POST` | `/sessions` | Registra ou reenvia uma sessão concluída |
 | `GET` | `/sessions?page=0&size=20` | Lista sessões do usuário |
 | `GET` | `/sessions/{clientId}` | Consulta uma sessão própria |
@@ -74,7 +76,8 @@ Somente `clientId` e `measurementDate` são obrigatórios. Valores ausentes fica
 
 ## Autenticação e privacidade
 
-- Login por email/senha; não há cadastro, reset ou login social. A conta inicial é criada pelo provisionador de ambiente (`APP_BOOTSTRAP_EMAIL` e `APP_BOOTSTRAP_PASSWORD`) e nunca por uma rota pública.
+- Login por email/senha; não há reset de senha nem login social. A conta dona (admin) é criada pelo provisionador de ambiente (`APP_BOOTSTRAP_EMAIL` e `APP_BOOTSTRAP_PASSWORD`). Se a conta já existir, as variáveis são ignoradas e a API inicia normalmente; a conta existente nunca é alterada.
+- Cadastro somente por convite: o admin chama `POST /invites` e repassa o código (formato `XXXX-XXXX-XXXX-XXXX-XXXX`, ~98 bits). Cada código vale para uma única conta e expira após `APP_INVITE_LIFETIME` (padrão `P7D`). Só o SHA-256 do código é guardado; espaços, hífens e maiúsculas/minúsculas são ignorados. `POST /auth/register` com `inviteCode`, `email` e `password` (12 a 72 bytes) retorna `400 invalid_invite` para código inválido, expirado ou usado, `400 invalid_password_length` e `409 email_already_registered`. Tentativas rejeitadas não consomem o convite. Contas cadastradas não são admin.
 - Senhas de 12 a 72 bytes UTF-8 são armazenadas com BCrypt (fator 12). Após cinco falhas para o mesmo email normalizado, novos logins ficam bloqueados por 15 minutos. A chave é guardada como SHA-256, não como email em texto claro.
 - O login emite um token aleatório opaco com validade fixa de 12 horas. Só o SHA-256 do token é persistido. O cliente envia `Authorization: Bearer ...`; logout revoga o token. Respostas, corpos, tokens e credenciais não são escritos nos logs.
 - Para o Angular, mantenha o token somente em memória e faça login novamente após recarregar a página. Não o persista em `localStorage` ou `sessionStorage`; proteja a aplicação contra XSS e mantenha HTTPS. A API não usa cookies, então não requer CSRF nem CORS com credenciais.
@@ -86,15 +89,10 @@ Somente `clientId` e `measurementDate` são obrigatórios. Valores ausentes fica
 Pré-requisitos: JDK 21, Maven 3.9+ e Docker Compose.
 
 ```sh
-# PostgreSQL e API (a primeira inicialização pode criar a conta privada)
+# PostgreSQL e API (a primeira inicialização cria a conta admin)
 APP_BOOTSTRAP_EMAIL=owner@example.test \
 APP_BOOTSTRAP_PASSWORD=dev-only-change-this-password \
 docker compose up --build -d
-
-# Depois que a conta for criada, remova as variáveis de bootstrap do contêiner
-docker compose stop api
-docker compose rm -f api
-docker compose up -d api
 
 curl -i http://localhost:8080/actuator/health
 ```
@@ -122,6 +120,8 @@ curl -s "$BASE/sessions?page=0&size=20" -H "Authorization: Bearer $TOKEN"
 curl -i "$BASE/measurements" -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d @measurement.json
 curl -i -X DELETE "$BASE/sessions/CLIENT_UUID" -H "Authorization: Bearer $TOKEN"
+# Somente admin: gera um convite de uso único para outra pessoa
+curl -s -X POST "$BASE/invites" -H "Authorization: Bearer $TOKEN"
 curl -i -X POST "$BASE/auth/logout" -H "Authorization: Bearer $TOKEN"
 ```
 
@@ -139,7 +139,7 @@ Ainda falta um adaptador no Angular para DTOs, login e bearer token em memória,
 
 1. Crie manualmente um **Web Service** com runtime **Docker** apontando para este repositório, região próxima ao banco, health check `/actuator/health` e `PORT` fornecida pelo Render. O Dockerfile usa Java 21, executa como usuário sem root e não grava dados no disco do serviço.
 2. Crie PostgreSQL gerenciado e configure a conexão interna do serviço com `PGHOST`, `PGPORT`, `PGDATABASE`, `PGUSER` e `PGPASSWORD` nos campos privados/secretos do Render. A URL JDBC é formada pelo Spring. Não publique a porta do banco nem use URL externa do banco entre serviços Render.
-3. Configure `APP_CORS_ALLOWED_ORIGINS` para a origem real do site Angular. Configure os dois valores `APP_BOOTSTRAP_*` somente para criar a conta inicial; após a primeira inicialização, remova ambos e reinicie o serviço.
+3. Configure `APP_CORS_ALLOWED_ORIGINS` para a origem real do site Angular. Configure os dois valores `APP_BOOTSTRAP_*` (como secretos) para criar a conta admin. Mantê-los depois não impede reinícios, mas remover reduz a exposição da senha.
 4. Antes de tratar como produção, selecione um plano PostgreSQL pago adequado, confirme backups e retenção incluídos, teste restauração e registre responsáveis. Não use serviço gratuito/de teste para histórico real.
 5. Para rollback, reverta o deploy do Web Service para a imagem/revisão anterior. Migrações Flyway são aditivas e não devem ser revertidas automaticamente; faça backup/snapshot antes de mudanças de esquema e prefira uma nova migração corretiva. Só restaure banco com avaliação do impacto em gravações posteriores.
 
