@@ -168,6 +168,16 @@ class RecordsApiIntegrationTest {
                 .andExpect(status().isUnauthorized())
                 .andExpect(jsonPath("$.code", is("unauthenticated")));
 
+        mvc.perform(get("/v3/api-docs"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.info.title", is("TreinAi API")))
+                .andExpect(jsonPath("$.components.securitySchemes.bearerAuth.scheme", is("bearer")))
+                .andExpect(jsonPath("$.paths['/api/v1/auth/login'].post.security").doesNotExist())
+                .andExpect(jsonPath("$.paths['/api/v1/sessions'].get.security[0].bearerAuth").isArray());
+
+        mvc.perform(get("/swagger-ui/index.html"))
+                .andExpect(status().isOk());
+
         mvc.perform(get("/actuator/health"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status", is("UP")))
