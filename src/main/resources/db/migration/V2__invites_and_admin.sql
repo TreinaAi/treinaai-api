@@ -9,6 +9,7 @@ CREATE TABLE invite_code (
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     expires_at TIMESTAMPTZ NOT NULL,
     used_at TIMESTAMPTZ,
-    used_by UUID REFERENCES app_user(id) ON DELETE SET NULL
+    used_by UUID REFERENCES app_user(id) ON DELETE SET NULL,
+    failed_attempts INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX invite_code_created_by_idx ON invite_code(created_by);

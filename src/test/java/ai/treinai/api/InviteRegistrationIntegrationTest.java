@@ -120,6 +120,20 @@ class InviteRegistrationIntegrationTest {
     }
 
     @Test
+    void repeatedEmailConflictsInvalidateTheInvite() throws Exception {
+        String code = createInvite(adminToken);
+        String existing = "probe-" + UUID.randomUUID() + "@example.test";
+        users.save(new UserAccount(UUID.randomUUID(), existing, passwordEncoder.encode(PASSWORD)));
+
+        for (int attempt = 0; attempt < 5; attempt++) {
+            register(code, existing, PASSWORD).andExpect(status().isConflict());
+        }
+        register(code, "new-" + UUID.randomUUID() + "@example.test", PASSWORD)
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.code", is("invalid_invite")));
+    }
+
+    @Test
     void expiredInvitesAreRejectedAndInvitesRequireAdmin() throws Exception {
         String code = createInvite(adminToken);
         jdbc.update("UPDATE invite_code SET expires_at = now() - interval '1 minute'");

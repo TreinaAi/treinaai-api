@@ -27,6 +27,7 @@ public class AuthService {
     // Crockford-style alphabet without ambiguous characters (0/O, 1/I/L, U).
     private static final String INVITE_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ";
     private static final int INVITE_CODE_LENGTH = 20;
+    private static final int MAX_INVITE_FAILURES = 5;
 
     private final UserAccountRepository users;
     private final JdbcTemplate jdbc;
@@ -76,7 +77,8 @@ public class AuthService {
         return issueToken(user.getId());
     }
 
-    @Transactional
+    // Failed attempts are committed so they count against the invite.
+    @Transactional(noRollbackFor = ApiException.class)
     public AuthDtos.LoginResponse register(AuthDtos.RegisterRequest request) {
         int passwordBytes = request.password().getBytes(StandardCharsets.UTF_8).length;
         if (passwordBytes < MIN_PASSWORD_BYTES || passwordBytes > MAX_PASSWORD_BYTES) {
@@ -85,19 +87,22 @@ public class AuthService {
         }
         String codeHash = sha256(normalizeInviteCode(request.inviteCode()));
         Boolean validInvite = jdbc.query(
-                "SELECT 1 FROM invite_code WHERE code_hash = ? AND used_at IS NULL AND expires_at > now() FOR UPDATE",
-                ResultSet::next, codeHash);
+                "SELECT 1 FROM invite_code WHERE code_hash = ? AND used_at IS NULL AND expires_at > now() " +
+                        "AND failed_attempts < ? FOR UPDATE",
+                ResultSet::next, codeHash, MAX_INVITE_FAILURES);
         if (!Boolean.TRUE.equals(validInvite)) {
             throw new ApiException(400, "invalid_invite", "Invite code is invalid, expired or already used.");
         }
 
         String email = request.email().trim().toLowerCase(Locale.ROOT);
+        // Checked before hashing so conflicts are cheap; ON CONFLICT still covers concurrent registrations.
         UUID userId = UUID.randomUUID();
-        int inserted = jdbc.update(
+        int inserted = users.findByEmail(email).isPresent() ? 0 : jdbc.update(
                 "INSERT INTO app_user(id, email, password_hash, is_admin) VALUES (?, ?, ?, false) " +
                         "ON CONFLICT (email) DO NOTHING",
                 userId, email, passwordEncoder.encode(request.password()));
         if (inserted == 0) {
+            jdbc.update("UPDATE invite_code SET failed_attempts = failed_attempts + 1 WHERE code_hash = ?", codeHash);
             throw new ApiException(409, "email_already_registered", "An account already exists for this email.");
         }
         jdbc.update("UPDATE invite_code SET used_at = now(), used_by = ? WHERE code_hash = ?", userId, codeHash);
